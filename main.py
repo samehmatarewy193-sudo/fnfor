@@ -2495,4 +2495,549 @@ async def post_init(application):
     # ── فتح كل الجروبات مع كل تشغيل للبوت (مش مشروط بحالة ملف القفل) ──
     # كان بيحصل إن أي إعادة تشغيل للبوت (ريستارت على Railway) بيلاقي
     # maintenance_lock.json فاضي (لو مفيش Volume دائم متوصّل)، فيعتبر إنها
-    # أول مرة (triggered=False) ويبدأ دورة قفل جديدة من الصفر
+    # أول مرة (triggered=False) ويبدأ دورة قفل جديدة من الصفر تلقائيًا —
+    # وده اللي كان بيقفل كل الجروبات من غير أي سبب حقيقي. اتشال التفعيل
+    # التلقائي ده نهائيًا، وبقى فيه بس فتح فوري لكل جروب معروف مع كل
+    # تشغيل، بغض النظر عن حالة الملف، عشان محدش يفضل مقفول للأبد.
+    asyncio.create_task(open_all_groups_now(application.bot))
+    await bridge_start(application)
+
+# ─────────────────────────────────────────────
+#  تشغيل — Flask + env vars (للسيرفر/الاستضافة)
+# ─────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════
+#  الجسر مع بوت البطولات — بلوك بوت المواجهات (python-telegram-bot)
+#
+#  طريقة الدمج:
+#   1) الصق هذا البلوك كله قبل سطر:  if __name__ == "__main__":
+#   2) تعديلات صغيرة في الملف:
+#      أ) في أول handle_msg بعد  w = wars.get(cid) ... try_recover_war  أضف:
+#             if w and (
+#                 (w.get("referee_id") and user.id == w["referee_id"]) or
+#                 (user.username and user.username.lower() == (w.get("referee_username") or "").lower().lstrip("@"))
+#             ):
+#                 is_creator = True; is_ref = True
+#      ب) بعد بلوك pending_moderation وقبل  if msg_cl.strip() in LINK_TRIGGERS  أضف:
+#             if w and w.get("match_id"):
+#                 if await handle_bridge_result_flow(update, context, cid, w, msg, msg_cl, user, is_creator):
+#                     return
+#      ج) أول دالة get_owner_mention أضف:
+#             _w = wars.get(chat_id)
+#             if _w and _w.get("referee_username"):
+#                 return "@" + _w["referee_username"].lstrip("@")
+#      د) cmd_start: استبدل  pass  بـ:
+#             await deliver_pending_links(context, update.effective_user.id)
+#      هـ) أول handle_private_war_list (قبل فحص RESPONSIBLE_USERNAMES) أضف:
+#             if update.effective_user:
+#                 await deliver_pending_links(context, update.effective_user.id)
+#      و) آخر post_init أضف:
+#             await bridge_start(application)
+#
+#  متغيرات Railway: TOURNAMENT_URL  BRIDGE_SECRET  TELETHON_SESSION_STRING
+#  (TOURNAMENT_URL مثال: http://اسم-سيرفيس-البطولات.railway.internal:8080)
+# ═══════════════════════════════════════════════════════════════
+import hmac
+import types
+from flask import request, jsonify
+
+try:
+    from telethon.tl.functions.channels import (
+        CreateChannelRequest, InviteToChannelRequest, EditAdminRequest,
+    )
+    from telethon.tl.functions.messages import ExportChatInviteRequest
+    from telethon.tl.types import ChatAdminRights
+    from telethon.utils import get_peer_id
+except ImportError:
+    CreateChannelRequest = None
+
+TOURNAMENT_URL = os.environ.get("TOURNAMENT_URL", "").rstrip("/")
+BRIDGE_SECRET  = os.environ.get("BRIDGE_SECRET", "")
+CREATE_GAP     = int(os.environ.get("GROUP_CREATE_GAP", "25"))   # ثواني بين كل إنشاء جروب (ضد FloodWait)
+
+JOBS_FILE    = _dp("bridge_jobs.json")
+PENDING_FILE = _dp("pending_links.json")
+jobs: dict = {}            # { match_id: {status, data, cid, tries, link} }
+pending_links: dict = {}   # { user_id(str): [ {text, link} ] }
+_bridge_loop = None
+_job_queue = None
+
+
+def _load_json(path, default):
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        print(f"❌ تحميل {path}: {e}")
+    return default
+
+
+def _save_json(path, obj):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"❌ حفظ {path}: {e}")
+
+
+def save_jobs():
+    _save_json(JOBS_FILE, jobs)
+
+
+def save_pending():
+    _save_json(PENDING_FILE, pending_links)
+
+
+def _hours_for_stage(stage: str) -> int:
+    return ROSTER_HOURS_16_QUARTER if stage in ("دور الـ 16", "ربع النهائي") else ROSTER_HOURS_SEMI_FINAL
+
+
+# ─────────────── استقبال المباريات من بوت البطولات ───────────────
+@web_app.route("/api/match", methods=["POST"])
+def api_match():
+    got = request.headers.get("X-Bridge-Secret", "")
+    if not BRIDGE_SECRET or not hmac.compare_digest(got, BRIDGE_SECRET):
+        return jsonify(error="unauthorized"), 401
+    d = request.get_json(silent=True) or {}
+    for k in ("match_id", "c1", "c2", "stage"):
+        if not d.get(k):
+            return jsonify(error=f"missing {k}"), 400
+    if _bridge_loop is None or _job_queue is None:
+        return jsonify(error="not ready"), 503          # المُرسل هيعيد المحاولة
+    mid = d["match_id"]
+    if mid in jobs:
+        return jsonify(status=jobs[mid]["status"]), 200   # idempotent
+    jobs[mid] = {"status": "queued", "data": d, "tries": 0}
+    save_jobs()
+    asyncio.run_coroutine_threadsafe(_job_queue.put(mid), _bridge_loop)
+    return jsonify(status="queued"), 202
+
+
+# ─────────────── إنشاء الجروب وإضافة الحكم ───────────────
+async def _resolve_user(client, uid, uname):
+    """ID أولاً (أدق)، ولو الجلسة ما تعرفوش يرجع لليوزرنيم."""
+    if uid:
+        try:
+            return await client.get_input_entity(int(uid))
+        except Exception:
+            pass
+    if uname:
+        try:
+            return await client.get_input_entity("@" + uname.lstrip("@"))
+        except Exception:
+            pass
+    return None
+
+
+async def _add_referee(client, channel, ent) -> bool:
+    if ent is None:
+        return False
+    try:
+        r = await client(InviteToChannelRequest(channel, [ent]))
+        if getattr(r, "missing_invitees", None):
+            return False
+        return True
+    except Exception as e:
+        print(f"⚠️ فشلت إضافة الحكم: {type(e).__name__}: {e}")
+        return False
+
+
+async def _deliver_link(application, uid, uname, text, link):
+    """خاص بالـ ID؛ لو فشل (الحكم ما فتحش البوت) يتخزن ويتبعت أول ما يكلمه."""
+    if uid:
+        try:
+            await application.bot.send_message(int(uid), f"{text}\n🔗 {link}", disable_web_page_preview=True)
+            return True
+        except Exception as e:
+            print(f"⚠️ الخاص فشل للحكم {uid}: {e}")
+    key = str(uid or ("@" + (uname or "").lstrip("@")))
+    pending_links.setdefault(key, []).append({"text": text, "link": link})
+    save_pending()
+    return False
+
+
+async def deliver_pending_links(context, user_id):
+    """أول ما الحكم يكلم البوت في الخاص → كل الروابط المتراكمة مرة واحدة."""
+    items = pending_links.pop(str(user_id), None)
+    uname = None
+    try:
+        u = (await context.bot.get_chat(user_id)).username
+        uname = ("@" + u) if u else None
+        if uname and uname in pending_links:
+            items = (items or []) + pending_links.pop(uname)
+    except Exception:
+        pass
+    if not items:
+        return
+    save_pending()
+    body = "📬 روابط مواجهاتك المتأخرة:\n\n" + "\n\n".join(f"{i['text']}\n🔗 {i['link']}" for i in items)
+    try:
+        await context.bot.send_message(user_id, body, disable_web_page_preview=True)
+    except Exception as e:
+        print(f"❌ تسليم الروابط المتراكمة لـ {user_id}: {e}")
+        pending_links.setdefault(str(user_id), []).extend(items)
+        save_pending()
+
+
+def _full_admin_rights():
+    """كل صلاحيات الأدمن (ظاهر مش Anonymous) — لمسؤول الحكام."""
+    return ChatAdminRights(
+        change_info=True, delete_messages=True, ban_users=True, invite_users=True,
+        pin_messages=True, add_admins=True, manage_call=True, other=True, anonymous=False)
+
+
+async def _process_job(application, mid, job):
+    if CreateChannelRequest is None or TelegramClient is None or not TELETHON_SESSIONS:
+        raise RuntimeError("Telethon أو TELETHON_SESSION_STRINGS مش متظبطين")
+    d = job["data"]
+    c1, c2 = d["c1"].upper(), d["c2"].upper()
+    runame = (d.get("referee_username") or "").lstrip("@")
+    rid = d.get("referee_id")
+
+    async def _op(client):
+        # الخطوة الحساسة: إنشاء الجروب. FloodWait هنا ← run_with_pool يبدّل الحساب.
+        res = await client(CreateChannelRequest(
+            title=f"⚔️ {c1} 0 - 0 {c2} ⚔️", about=f"{d.get('tid','')} | {d['stage']}", megagroup=True))
+        channel = res.chats[0]
+        cid = get_peer_id(channel)
+        job["cid"] = cid
+        save_jobs()
+        client.flood_sleep_threshold = 60   # من هنا Telethon يستنى الفلود الصغير لوحده
+
+        try:
+            # البوت أدمن بالصلاحيات اللازمة (ومنها ترقية الأعضاء عشان يرفّع مسؤول الحكام لو دخل بعدين)
+            bot_ent = await client.get_input_entity("@" + application.bot.username)
+            await client(InviteToChannelRequest(channel, [bot_ent]))
+            await client(EditAdminRequest(
+                channel, bot_ent,
+                ChatAdminRights(change_info=True, delete_messages=True, ban_users=True,
+                                invite_users=True, pin_messages=True, manage_call=True,
+                                add_admins=True, other=True),
+                rank="Bot"))
+
+            # الحكم: إضافة ثم ترقية أدمن ظاهر (مش Anonymous)
+            ref_ent = await _resolve_user(client, rid, runame)
+            added = await _add_referee(client, channel, ref_ent)
+            if added:
+                try:
+                    await client(EditAdminRequest(
+                        channel, ref_ent,
+                        ChatAdminRights(change_info=True, delete_messages=True, ban_users=True,
+                                        invite_users=True, pin_messages=True, anonymous=False),
+                        rank="الحكم"))
+                except Exception as e:
+                    print(f"⚠️ ترقية الحكم فشلت (مش مشكلة، بيعتبر مالك بالبوت): {e}")
+
+            # مسؤول الحكام (@z6_i3): إضافة + ترقية بكامل الصلاحيات من أول لحظة
+            # (لو الإضافة فشلت بسبب الخصوصية، البوت هيرقّيه أول ما يدخل بالرابط)
+            for uname in sorted(AUTO_ADMIN_USERNAMES):
+                try:
+                    ent = await _resolve_user(client, None, uname)
+                    if ent is None:
+                        print(f"⚠️ مقدرتش أوصل لـ @{uname} من الحساب ده.")
+                        continue
+                    await _add_referee(client, channel, ent)
+                    await client(EditAdminRequest(channel, ent, _full_admin_rights(), rank="مسؤول الحكام"))
+                except Exception as e:
+                    print(f"⚠️ ترقية @{uname} عند الإنشاء فشلت (هيترقّى أول ما يدخل): {type(e).__name__}: {e}")
+
+            link = (await client(ExportChatInviteRequest(channel))).link
+            job["link"] = link
+
+            await asyncio.sleep(2)   # وقت للبوت يتعرف على الجروب
+
+            # بدء المواجهة تلقائياً (بدون كتابة A VS B ولا سؤال الدور)
+            ctx = types.SimpleNamespace(bot=application.bot, bot_data=application.bot_data)
+
+            async def _reply(text, **kw):
+                return await application.bot.send_message(cid, text, **kw)
+
+            fake_update = types.SimpleNamespace(message=types.SimpleNamespace(reply_text=_reply))
+            stage = d["stage"]
+            await _finalize_war(fake_update, ctx, cid, c1, c2, stage, _hours_for_stage(stage),
+                                "@" + runame if runame else "—", now_ts())
+            w = wars[cid]
+            w["match_id"] = mid
+            w["tournament"] = d.get("tid")
+            w["referee_id"] = rid
+            w["referee_username"] = runame
+            w["invite_link"] = link
+            save()
+
+            await notify_subscribed_groups(application, d, link)
+
+            if not added:
+                title = f"⚔️ {c1} VS {c2} — {d['stage']} — {d.get('tid','')}"
+                sent = await _deliver_link(application, rid, runame, title, link)
+                print(f"ℹ️ إضافة الحكم فشلت — الرابط {'اتبعت' if sent else 'اتحفظ كمعلّق'}")
+        except FloodWaitError as e:
+            # الجروب اتعمل فعلاً — مش هنبدّل الحساب عشان منكررش الجروب
+            raise RuntimeError(f"FloodWait {e.seconds}s بعد إنشاء الجروب {cid} — راجع الجروب أو أعد الإرسال.")
+
+    await run_with_pool(_op)
+
+
+async def _bridge_worker(application):
+    while True:
+        mid = await _job_queue.get()
+        job = jobs.get(mid)
+        if not job or job["status"] != "queued":
+            continue
+        wait = CREATE_GAP
+        try:
+            job["status"] = "creating"
+            save_jobs()
+            await _process_job(application, mid, job)
+            job["status"] = "done"
+        except FloodWaitError as e:
+            job["status"] = "queued"
+            wait = e.seconds + 5
+            await _job_queue.put(mid)
+            print(f"⏳ FloodWait {e.seconds}s")
+        except Exception as e:
+            job["tries"] = job.get("tries", 0) + 1
+            print(f"❌ فشل إنشاء مواجهة {mid}: {type(e).__name__}: {e}")
+            if job["tries"] < 3 and not job.get("cid"):
+                job["status"] = "queued"
+                await _job_queue.put(mid)
+            else:
+                job["status"] = "failed"
+                job["error"] = str(e)
+                try:
+                    await application.bot.send_message(RESULTS_DESTINATION, f"⚠️ فشل إنشاء مواجهة {mid}: {e}")
+                except Exception:
+                    pass
+        save_jobs()
+        await asyncio.sleep(wait)
+
+
+# ─────────────── خطوة النتيجة (الحكم) → بوت البطولات ───────────────
+async def _push_result(cid):
+    w = wars.get(cid)
+    if not w or not w.get("result") or w.get("result_sent"):
+        return
+    r = w["result"]
+    payload = {"match_id": w["match_id"], "winner": r["w"], "ws": r["ws"], "ls": r["ls"]}
+    for attempt in range(200):
+        try:
+            async with httpx.AsyncClient(timeout=20) as c:
+                resp = await c.post(TOURNAMENT_URL + "/api/result", json=payload,
+                                    headers={"X-Bridge-Secret": BRIDGE_SECRET})
+            if resp.status_code == 200:
+                w["result_sent"] = True
+                save()
+                return
+            if resp.status_code in (400, 404, 409, 410):
+                w["result_sent"] = True
+                save()
+                try:
+                    await _bot_app.bot.send_message(
+                        cid, f"⚠️ بوت البطولات رفض النتيجة ({resp.status_code}): {resp.text}\nكلّم المالك.")
+                except Exception:
+                    pass
+                return
+            print(f"[bridge] result {resp.status_code}: {resp.text}")
+        except Exception as e:
+            print(f"[bridge] result: {e}")
+        await asyncio.sleep(min(300, 15 * (attempt + 1)))
+
+
+async def handle_bridge_result_flow(update, context, cid, w, msg, msg_cl, user, is_creator) -> bool:
+    """«انتهت المواجهة» → يسأل الحكم عن الفايز والنتيجة → يبعتها لبوت البطولات بنفس match_id."""
+    if not is_creator or w.get("result_sent"):
+        return False
+
+    if w.get("waiting_result"):
+        text = msg.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789'))
+        if msg_cl.strip() in ("الغاء", "الغا"):
+            w["waiting_result"] = False
+            save()
+            await update.message.reply_text("✅ اتلغى تسجيل النتيجة.")
+            return True
+        m = re.match(r'^\s*(?:WIN\s+)?([A-Za-z0-9]{2,4})\s+(\d{1,2})\s*[/\-:]\s*(\d{1,2})\s*$', text, re.I)
+        if not m:
+            await update.message.reply_text("❌ الصيغة: اسم_الكلان نتيجة_الفايز/نتيجة_الخاسر\nمثال: STO 4/2\n(أو: الغاء)")
+            return True
+        win = m.group(1).upper()
+        ws, ls = int(m.group(2)), int(m.group(3))
+        if win not in (w["c1"]["n"].upper(), w["c2"]["n"].upper()):
+            await update.message.reply_text(f"❌ الكلان لازم يكون {w['c1']['n']} أو {w['c2']['n']}.")
+            return True
+        if ws <= ls:
+            await update.message.reply_text("❌ نتيجة الفايز لازم تكون أكبر من الخاسر (اكتب نقاط الفايز الأول).")
+            return True
+        w["result"] = {"w": win, "ws": ws, "ls": ls}
+        w["waiting_result"] = False
+        w["active"] = False
+        w["end_ts"] = now_ts()
+        save()
+        await update.message.reply_text(f"✅ اتسجل فوز {win} بنتيجة {ws}/{ls}. جاري إرسالها للبطولة...")
+        asyncio.create_task(_push_result(cid))
+        asyncio.create_task(task_auto_send_after_6h(cid, context, TIME_AUTO_END))
+        return True
+
+    if "انتهت المواجهه" in msg_cl:
+        w["waiting_result"] = True
+        save()
+        await update.message.reply_text(
+            "📝 اكتب اسم الكلان الفايز ونتيجته بالشكل ده:\nاسم_الكلان نتيجة_الفايز/نتيجة_الخاسر\n"
+            f"مثال: {w['c1']['n']} 4/2\n"
+            f"(النتيجة الحالية في الجدول: {w['c1']['n']} {w['c1']['s']} - {w['c2']['s']} {w['c2']['n']})\n"
+            "للتراجع: الغاء")
+        return True
+    return False
+
+
+# ─────────────── /use و /ban — اشتراك الجروبات في روابط مواجهات كلان ───────────────
+USE_ADMINS = {u.strip().lower().lstrip("@") for u in os.environ.get("USE_ADMINS", "z6_i3").split(",") if u.strip()}
+SUBS_FILE  = _dp("clan_subs.json")
+clan_subs: dict = {}      # { "STO": [group_id, ...] }
+
+
+def save_subs():
+    _save_json(SUBS_FILE, clan_subs)
+
+
+def _use_allowed(update) -> bool:
+    u = update.effective_user
+    return bool(u and u.username and u.username.lower() in USE_ADMINS)
+
+
+def _clan_args(context):
+    return [a.upper() for a in (context.args or []) if re.fullmatch(r"[A-Za-z0-9]{2,4}", a)]
+
+
+async def cmd_use(update, context):
+    """/use CLAN — كل روابط مواجهات الكلان ده تتبعت للجروب ده."""
+    chat = update.effective_chat
+    if not update.message or chat.type not in ("group", "supergroup") or not _use_allowed(update):
+        return
+    clans = _clan_args(context)
+    if not clans:
+        mine = sorted(c for c, g in clan_subs.items() if chat.id in g)
+        await update.message.reply_text(
+            "الصيغة: /use اسم_الكلان\n" + (f"الكلانات المشترك فيها الجروب ده: {' ، '.join(mine)}" if mine else ""))
+        return
+    for c in clans:
+        lst = clan_subs.setdefault(c, [])
+        if chat.id not in lst:
+            lst.append(chat.id)
+    save_subs()
+    await update.message.reply_text(f"✅ هتوصل للجروب ده روابط كل مواجهات: {' ، '.join(clans)}")
+
+
+async def cmd_ban(update, context):
+    """/ban CLAN — يوقف إرسال روابط الكلان ده للجروب ده."""
+    chat = update.effective_chat
+    if not update.message or chat.type not in ("group", "supergroup") or not _use_allowed(update):
+        return
+    clans = _clan_args(context)
+    if not clans:
+        await update.message.reply_text("الصيغة: /ban اسم_الكلان")
+        return
+    done = []
+    for c in clans:
+        lst = clan_subs.get(c, [])
+        if chat.id in lst:
+            lst.remove(chat.id)
+            done.append(c)
+        if not lst:
+            clan_subs.pop(c, None)
+    save_subs()
+    await update.message.reply_text(
+        f"🚫 اتوقف إرسال روابط: {' ، '.join(done)}" if done else "⚠️ الجروب ده مش مشترك في الكلانات دي.")
+
+
+async def notify_subscribed_groups(application, d, link):
+    """يبعت رابط المواجهة لكل جروب مشترك في أي من الكلانين (مرة واحدة لكل جروب)."""
+    c1, c2 = d["c1"].upper(), d["c2"].upper()
+    targets = []
+    for c in (c1, c2):
+        for gid in clan_subs.get(c, []):
+            if gid not in targets:
+                targets.append(gid)
+    text = (f"⚔️ مواجهة جديدة: {c1} VS {c2}\n🏆 {d.get('tid','')} — {d['stage']}\n"
+            f"👨‍⚖️ الحكم: @{(d.get('referee_username') or '—').lstrip('@')}\n🔗 {link}")
+    for gid in targets:
+        try:
+            await application.bot.send_message(gid, text, disable_web_page_preview=True)
+        except Exception as e:
+            print(f"⚠️ تعذّر إرسال الرابط للجروب المشترك {gid}: {e}")
+        await asyncio.sleep(1)
+
+
+# ─────────────── تشغيل الجسر مع البوت ───────────────
+_bot_app = None
+
+
+async def bridge_start(application):
+    global _bridge_loop, _job_queue, _bot_app
+    _bot_app = application
+    _bridge_loop = asyncio.get_running_loop()
+    _job_queue = asyncio.Queue()
+    jobs.update(_load_json(JOBS_FILE, {}))
+    pending_links.update(_load_json(PENDING_FILE, {}))
+    clan_subs.update({k: v for k, v in _load_json(SUBS_FILE, {}).items()})
+
+    for mid, j in list(jobs.items()):
+        if j["status"] == "queued":
+            await _job_queue.put(mid)
+        elif j["status"] == "creating":
+            # اتقطع في النص (ريستارت) — ممكن جروب نص-متعمل، فبنبلّغ بدل ما نكرر
+            j["status"] = "failed"
+            j["error"] = "اتقطع بسبب إعادة تشغيل"
+            try:
+                await application.bot.send_message(
+                    RESULTS_DESTINATION, f"⚠️ مواجهة {mid} اتقطع إنشاؤها بإعادة تشغيل — راجع الجروب {j.get('cid')} أو أعد الإرسال.")
+            except Exception:
+                pass
+    save_jobs()
+    asyncio.create_task(_bridge_worker(application))
+
+    # استكمال أي نتيجة لسه ما وصلتش لبوت البطولات
+    for cid, w in list(wars.items()):
+        if w.get("match_id") and w.get("result") and not w.get("result_sent"):
+            asyncio.create_task(_push_result(cid))
+    print("🌉 الجسر شغال")
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_flask, daemon=True).start()
+    load()
+    load_images()
+    load_groups()
+    load_rules()
+    load_warnings()
+    load_maintenance()
+
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start",    cmd_start))
+    app.add_handler(CommandHandler("setimage", cmd_setimage))
+    app.add_handler(CommandHandler("images",   cmd_images))
+    app.add_handler(CommandHandler("link",     cmd_group_link))
+    app.add_handler(CommandHandler("use",      cmd_use))
+    app.add_handler(CommandHandler("ban",      cmd_ban))
+    app.add_handler(ChatMemberHandler(track_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(track_any_member_join, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_chat_members))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        handle_private_war_list
+    ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP),
+        handle_msg
+    ))
+
+    print("✅ البوت يعمل...")
+    print(f"📤 الرابط سيُرسل إلى: {RESULTS_DESTINATION}")
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
