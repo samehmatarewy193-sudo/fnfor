@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import inspect
+import time
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
 from telegram import Update, ChatPermissions
@@ -68,7 +69,109 @@ RESULTS_DESTINATION  = 8911160665  # آيدي الشخص/الجروب اللي �
 # ── إعدادات جلسة Telethon (لحساب التاكات من الهستوري) ──
 TELETHON_API_ID         = 26604893  # ← حط الـ API_ID بتاعك هنا (رقم)
 TELETHON_API_HASH       = "b4dad6237531036f1a4bb2580e4985b1"
-TELETHON_SESSION_STRING = os.environ.get("TELETHON_SESSION_STRING", "")
+# ── حسابات Telethon المتعددة (تناوب تلقائي عند FloodWait) ──
+# حط كل الـ session strings في متغير واحد مفصولة بفاصلة (أو سطر جديد):
+#     TELETHON_SESSION_STRINGS=sess1,sess2,sess3
+# المتغير القديم TELETHON_SESSION_STRING لسه شغال (وممكن يكون فيه أكتر من واحد برضو).
+def _parse_sessions() -> list:
+    raw = "\n".join([
+        os.environ.get("TELETHON_SESSION_STRINGS", ""),
+        os.environ.get("TELETHON_SESSION_STRING", ""),
+    ])
+    out = []
+    for x in re.split(r"[,;\s]+", raw):
+        x = x.strip().strip("\"'")
+        if x and x not in out:
+            out.append(x)
+    return out
+
+TELETHON_SESSIONS       = _parse_sessions()
+TELETHON_SESSION_STRING = TELETHON_SESSIONS[0] if TELETHON_SESSIONS else ""
+
+
+class _SessionPool:
+    """طابور حسابات: الأول في الطابور هو اللي بيشتغل. أول ما حساب يبلع FloodWait
+    بيروح آخر الطابور ويتجرب اللي بعده، ولو الكل واخد فلود بنستنى أقرب واحد يفك."""
+    def __init__(self, sessions):
+        self.queue = list(sessions)
+        self.flood_until = {}
+        self.bad = set()
+
+    def num(self, sess) -> str:
+        try:
+            return str(TELETHON_SESSIONS.index(sess) + 1)
+        except ValueError:
+            return "?"
+
+    def candidates(self) -> list:
+        t = time.time()
+        return [x for x in self.queue if x not in self.bad and self.flood_until.get(x, 0) <= t]
+
+    def mark_flood(self, sess, seconds):
+        self.flood_until[sess] = time.time() + seconds + 2
+        if sess in self.queue:
+            self.queue.remove(sess)
+            self.queue.append(sess)
+
+    def mark_bad(self, sess):
+        self.bad.add(sess)
+
+    def seconds_to_next_free(self):
+        alive = [x for x in self.queue if x not in self.bad]
+        if not alive:
+            return None
+        return max(0.0, min(self.flood_until.get(x, 0) for x in alive) - time.time())
+
+_pool = _SessionPool(TELETHON_SESSIONS)
+
+
+async def run_with_pool(op, max_wait: int = 3600):
+    """بينفّذ op(client) بأول حساب متاح. FloodWait ← الحساب يروح آخر الطابور
+    ويجرب اللي بعده. لو الكل فلود يستنى أقرب واحد يفك (لحد max_wait ثانية)."""
+    if TelegramClient is None:
+        raise RuntimeError("مكتبة Telethon مش متثبتة على السيرفر.")
+    if not TELETHON_SESSIONS:
+        raise RuntimeError("مفيش session strings — حط TELETHON_SESSION_STRINGS في متغيرات البيئة.")
+    while True:
+        cands = _pool.candidates()
+        if not cands:
+            wait = _pool.seconds_to_next_free()
+            if wait is None:
+                raise RuntimeError("كل الـ sessions غير صالحة/منتهية — لازم تولّد جديدة.")
+            if wait > max_wait:
+                raise RuntimeError(f"كل الحسابات واخدة فلود — أقرب واحد هيفك بعد {int(wait)} ثانية.")
+            print(f"⏳ كل الحسابات واخدة فلود — استنى {int(wait)} ثانية لحد ما أقرب واحد يفك...")
+            await asyncio.sleep(wait + 1)
+            continue
+        for sess in cands:
+            n = _pool.num(sess)
+            client = TelegramClient(StringSession(sess), TELETHON_API_ID, TELETHON_API_HASH)
+            client.flood_sleep_threshold = 0   # FloodWait يظهر فورًا بدل ما Telethon يستنى لوحده
+            try:
+                try:
+                    await client.connect()
+                    ok = await client.is_user_authorized()
+                except FloodWaitError:
+                    raise
+                except Exception as e:
+                    print(f"⚠️ الحساب رقم {n} مش صالح: {type(e).__name__}: {e}")
+                    _pool.mark_bad(sess)
+                    continue
+                if not ok:
+                    print(f"⚠️ الحساب رقم {n}: الـ session منتهي/غير مسجّل دخول — اتخطى.")
+                    _pool.mark_bad(sess)
+                    continue
+                return await op(client)
+            except FloodWaitError as e:
+                _pool.mark_flood(sess, e.seconds)
+                print(f"⏳ الحساب رقم {n} واخد فلود {e.seconds} ثانية — راح آخر الطابور، بجرب اللي بعده.")
+                continue
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
 AU_LINK             = "https://t.me/arab_union3"
 
 # ── مسار التخزين الدائم ──
@@ -182,6 +285,68 @@ async def _silent_kick_if_banned(context, chat, user_obj, message_id=None) -> bo
             pass
     print(f"🚫 طرد صامت لآيدي محظور ({user_obj.id}) من الجروب {chat.id}.")
     return True
+
+# ─────────────────────────────────────────────
+#  ترقية تلقائية لمسؤول الحكام (@z6_i3) أول ما يدخل أي مواجهة — مشرف بكامل الصلاحيات
+#  (غيّر/زوّد اليوزرات من متغير AUTO_ADMIN_USERNAMES مفصولة بفاصلة)
+#  ملحوظة: البوت لازم يكون أدمن وعنده صلاحية "إضافة مشرفين" في الجروب.
+# ─────────────────────────────────────────────
+AUTO_ADMIN_USERNAMES = {u.strip().lower().lstrip("@")
+                        for u in os.environ.get("AUTO_ADMIN_USERNAMES", "z6_i3").split(",") if u.strip()}
+
+_FULL_ADMIN_KW = dict(
+    is_anonymous=False, can_manage_chat=True, can_change_info=True,
+    can_delete_messages=True, can_invite_users=True, can_restrict_members=True,
+    can_pin_messages=True, can_promote_members=True, can_manage_video_chats=True,
+)
+_FULL_ADMIN_FLAGS = ("can_manage_chat", "can_change_info", "can_delete_messages", "can_invite_users",
+                     "can_restrict_members", "can_pin_messages", "can_promote_members",
+                     "can_manage_video_chats")
+_auto_admin_checked: dict = {}
+
+def _is_full_admin(m) -> bool:
+    if m.status == "creator":
+        return True
+    if m.status != "administrator":
+        return False
+    return all(getattr(m, f, False) for f in _FULL_ADMIN_FLAGS) and not getattr(m, "is_anonymous", False)
+
+async def _promote_full(bot, chat_id: int, user_id: int) -> bool:
+    # أول محاولة بصلاحية المواضيع (للجروبات المنتدى)، ولو اترفضت نجرب من غيرها
+    for with_topics in (True, False):
+        kw = dict(_FULL_ADMIN_KW)
+        if with_topics:
+            kw["can_manage_topics"] = True
+        try:
+            await bot.promote_chat_member(chat_id, user_id, **kw)
+            return True
+        except Exception as e:
+            if not with_topics:
+                print(f"❌ فشل ترقية {user_id} في الجروب {chat_id}: {e}")
+    return False
+
+async def _auto_promote_if_needed(context, chat, user_obj, force: bool = False) -> bool:
+    if not user_obj or not user_obj.username:
+        return False
+    if user_obj.username.lower() not in AUTO_ADMIN_USERNAMES:
+        return False
+    if not chat or chat.type not in ("group", "supergroup"):
+        return False
+    now = time.time()
+    if not force and now - _auto_admin_checked.get(chat.id, 0) < 600:
+        return False
+    _auto_admin_checked[chat.id] = now
+    try:
+        m = await context.bot.get_chat_member(chat.id, user_obj.id)
+        if _is_full_admin(m):
+            return False
+    except Exception as e:
+        print(f"⚠️ تعذّر فحص حالة @{user_obj.username} في الجروب {chat.id}: {e}")
+        return False
+    ok = await _promote_full(context.bot, chat.id, user_obj.id)
+    if ok:
+        print(f"👑 اترقّى @{user_obj.username} مشرف بكامل الصلاحيات في الجروب {chat.id}.")
+    return ok
 
 def is_tag_admin(user, is_creator: bool) -> bool:
     if is_creator:
@@ -594,7 +759,9 @@ async def track_any_member_join(update: Update, context: ContextTypes.DEFAULT_TY
     new_status = cmu.new_chat_member.status
     if old_status in ("member", "administrator", "creator") or new_status in ("left", "kicked"):
         return
-    await _silent_kick_if_banned(context, cmu.chat, cmu.new_chat_member.user)
+    if await _silent_kick_if_banned(context, cmu.chat, cmu.new_chat_member.user):
+        return
+    await _auto_promote_if_needed(context, cmu.chat, cmu.new_chat_member.user, force=True)
 
 async def handle_new_chat_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """طبقة حماية إضافية: رسالة الانضمام الخدمية العادية (لو ظهرت) بتتفحص
@@ -602,7 +769,9 @@ async def handle_new_chat_members(update: Update, context: ContextTypes.DEFAULT_
     if not update.message or not update.message.new_chat_members:
         return
     for member in update.message.new_chat_members:
-        await _silent_kick_if_banned(context, update.effective_chat, member)
+        if await _silent_kick_if_banned(context, update.effective_chat, member):
+            continue
+        await _auto_promote_if_needed(context, update.effective_chat, member, force=True)
 
 async def send_groups_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active = {k: v for k, v in known_groups.items() if not v.get("removed")}
@@ -1070,6 +1239,9 @@ async def ban_blacklisted_members(context, chat_id: int) -> list:
     return banned_now
 
 async def get_owner_mention(context, chat_id: int) -> str:
+    _w = wars.get(chat_id)
+    if _w and _w.get("referee_username"):
+        return "@" + _w["referee_username"].lstrip("@")
     try:
         admins = await context.bot.get_chat_administrators(chat_id)
         for a in admins:
@@ -1335,8 +1507,8 @@ async def _join_group_via_link(client, invite_link: str):
             await client(JoinChannelRequest(username))
     except UserAlreadyParticipantError:
         pass
-    except FloodWaitError as e:
-        raise RuntimeError(f"تليجرام طلب الانتظار {e.seconds} ثانية قبل محاولة الدخول تاني.")
+    except FloodWaitError:
+        raise   # بيتعالج في run_with_pool (تبديل الحساب)
     except (InviteHashExpiredError, InviteHashInvalidError) as e:
         raise RuntimeError(f"رابط الدعوة غير صالح/منتهي: {e}")
 
@@ -1466,70 +1638,63 @@ async def run_tag_count_now(chat_id: int, context, team1: list, team2: list, bas
             pass
         return
 
-    if not TELETHON_SESSION_STRING:
+    if not TELETHON_SESSIONS:
         try:
-            await context.bot.send_message(chat_id, "❌ TELETHON_SESSION_STRING مش متحطوط في متغيرات البيئة.")
+            await context.bot.send_message(chat_id, "❌ TELETHON_SESSION_STRINGS مش متحطوط في متغيرات البيئة.")
         except:
             pass
         return
 
-    client = TelegramClient(StringSession(TELETHON_SESSION_STRING), TELETHON_API_ID, TELETHON_API_HASH)
-    await client.connect()
-    if not await client.is_user_authorized():
+    async def _op(client):
+        chat = None
         try:
-            await context.bot.send_message(chat_id, "❌ الـ session string مش صالح/منتهي. لازم تولّد واحد جديد.")
-        except:
-            pass
-        await client.disconnect()
-        return
-    chat = None
-    try:
-        w = wars.get(chat_id)
-        if w is None:
-            raise RuntimeError("المواجهة مش موجودة في البيانات (اتشالت أو اتغيرت).")
-        try:
-            invite_link = await get_or_create_war_link(context, chat_id, w)
-        except Exception as e:
-            raise RuntimeError(f"مقدرش أجيب رابط دعوة من البوت: {e}")
-        if not invite_link:
-            raise RuntimeError("مقدرش أجيب رابط دعوة من البوت (لازم يكون أدمن بصلاحية دعوة أعضاء).")
-
-        await _join_group_via_link(client, invite_link)
-        chat = await client.get_entity(chat_id)
-
-        for days in (2, 3):
-            end_ts = base_ts + days * 24 * 3600
-            label = f"من بداية المواجهة لحد يوم {days}"
+            w = wars.get(chat_id)
+            if w is None:
+                raise RuntimeError("المواجهة مش موجودة في البيانات (اتشالت أو اتغيرت).")
             try:
-                result = await _count_tags_for_range(client, chat, team1, team2, base_ts, end_ts)
+                invite_link = await get_or_create_war_link(context, chat_id, w)
             except Exception as e:
-                print(f"❌ خطأ في حساب التاكات (يوم {days}): {e}")
+                raise RuntimeError(f"مقدرش أجيب رابط دعوة من البوت: {e}")
+            if not invite_link:
+                raise RuntimeError("مقدرش أجيب رابط دعوة من البوت (لازم يكون أدمن بصلاحية دعوة أعضاء).")
+
+            await _join_group_via_link(client, invite_link)   # FloodWait هنا ← تبديل الحساب
+            client.flood_sleep_threshold = 60
+            chat = await client.get_entity(chat_id)
+
+            for days in (2, 3):
+                end_ts = base_ts + days * 24 * 3600
+                label = f"من بداية المواجهة لحد يوم {days}"
                 try:
-                    await context.bot.send_message(chat_id, f"❌ حصل خطأ أثناء حساب التاكات (يوم {days}): {e}")
-                except:
-                    pass
-                continue
-            text = await build_tag_report_text(context, team1, team2, result, label)
-            try:
-                await context.bot.send_message(chat_id, text, disable_web_page_preview=True)
-            except Exception as e:
-                print(f"❌ خطأ في إرسال تقرير التاكات: {e}")
+                    result = await _count_tags_for_range(client, chat, team1, team2, base_ts, end_ts)
+                except Exception as e:
+                    print(f"❌ خطأ في حساب التاكات (يوم {days}): {e}")
+                    try:
+                        await context.bot.send_message(chat_id, f"❌ حصل خطأ أثناء حساب التاكات (يوم {days}): {e}")
+                    except:
+                        pass
+                    continue
+                text = await build_tag_report_text(context, team1, team2, result, label)
+                try:
+                    await context.bot.send_message(chat_id, text, disable_web_page_preview=True)
+                except Exception as e:
+                    print(f"❌ خطأ في إرسال تقرير التاكات: {e}")
+        finally:
+            if chat is not None:
+                try:
+                    await client(LeaveChannelRequest(chat))
+                    print("👋 الجلسة خرجت من الجروب.")
+                except Exception as e:
+                    print(f"⚠️ مقدرش يخرج من الجروب: {e}")
 
+    try:
+        await run_with_pool(_op)
     except Exception as e:
         print(f"❌ خطأ عام في حساب التاكات: {e}")
         try:
             await context.bot.send_message(chat_id, f"❌ حصل خطأ أثناء دخول الجلسة للجروب: {e}")
         except:
             pass
-
-    finally:
-        if chat is not None:
-            try:
-                await client(LeaveChannelRequest(chat))
-                print("👋 الجلسة خرجت من الجروب.")
-            except Exception as e:
-                print(f"⚠️ مقدرش يخرج من الجروب: {e}")
-        await client.disconnect()
 
 # ─────────────────────────────────────────────
 #  استعادة المهام بعد إعادة التشغيل
@@ -1559,7 +1724,8 @@ async def restore_tasks(application):
 #  /start
 # ─────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pass
+    if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+        await deliver_pending_links(context, update.effective_user.id)
 
 # ─────────────────────────────────────────────
 #  /setimage
@@ -1789,6 +1955,8 @@ async def handle_private_war_list(update: Update, context: ContextTypes.DEFAULT_
     if not update.message or not update.message.text:
         return
     user = update.effective_user
+    if user:
+        await deliver_pending_links(context, user.id)
     if not user or not user.username or user.username.lower() not in RESPONSIBLE_USERNAMES:
         return
     text = update.message.text.strip()
@@ -1950,6 +2118,7 @@ async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if await _silent_kick_if_banned(context, update.effective_chat, user, update.message.message_id):
         return
+    await _auto_promote_if_needed(context, update.effective_chat, user)
 
     remember_chat(update.effective_chat)
     await lock_group_if_needed(context.bot, update.effective_chat)
@@ -1966,6 +2135,14 @@ async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     w = wars.get(cid)
     if not w:
         w = await try_recover_war(cid, context)
+
+    # الحكم المسجّل في المواجهة له نفس صلاحيات المالك
+    if w and (
+        (w.get("referee_id") and user.id == w["referee_id"]) or
+        (user.username and user.username.lower() == (w.get("referee_username") or "").lower().lstrip("@"))
+    ):
+        is_creator = True
+        is_ref = True
 
     if await handle_warning_system(update, context, cid, is_creator):
         return
@@ -1999,6 +2176,10 @@ async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await update.message.reply_text("❓ اكتب: اطرد / الغاء تقييد (كـ رد على رسالة التنبيه).")
         return
+
+    if w and w.get("match_id"):
+        if await handle_bridge_result_flow(update, context, cid, w, msg, msg_cl, user, is_creator):
+            return
 
     if msg_cl.strip() in LINK_TRIGGERS:
         await cmd_group_link(update, context)
@@ -2314,50 +2495,4 @@ async def post_init(application):
     # ── فتح كل الجروبات مع كل تشغيل للبوت (مش مشروط بحالة ملف القفل) ──
     # كان بيحصل إن أي إعادة تشغيل للبوت (ريستارت على Railway) بيلاقي
     # maintenance_lock.json فاضي (لو مفيش Volume دائم متوصّل)، فيعتبر إنها
-    # أول مرة (triggered=False) ويبدأ دورة قفل جديدة من الصفر تلقائيًا —
-    # وده اللي كان بيقفل كل الجروبات من غير أي سبب حقيقي. اتشال التفعيل
-    # التلقائي ده نهائيًا، وبقى فيه بس فتح فوري لكل جروب معروف مع كل
-    # تشغيل، بغض النظر عن حالة الملف، عشان محدش يفضل مقفول للأبد.
-    asyncio.create_task(open_all_groups_now(application.bot))
-
-# ─────────────────────────────────────────────
-#  تشغيل — Flask + env vars (للسيرفر/الاستضافة)
-# ─────────────────────────────────────────────
-if __name__ == "__main__":
-    threading.Thread(target=run_flask, daemon=True).start()
-    load()
-    load_images()
-    load_groups()
-    load_rules()
-    load_warnings()
-    load_maintenance()
-
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
-    )
-
-    app.add_handler(CommandHandler("start",    cmd_start))
-    app.add_handler(CommandHandler("setimage", cmd_setimage))
-    app.add_handler(CommandHandler("images",   cmd_images))
-    app.add_handler(CommandHandler("link",     cmd_group_link))
-    app.add_handler(ChatMemberHandler(track_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.add_handler(ChatMemberHandler(track_any_member_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_chat_members))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
-    app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-        handle_private_war_list
-    ))
-    app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP),
-        handle_msg
-    ))
-
-    print("✅ البوت يعمل...")
-    print(f"📤 الرابط سيُرسل إلى: {RESULTS_DESTINATION}")
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    # أول مرة (triggered=False) ويبدأ دورة قفل جديدة من الصفر
