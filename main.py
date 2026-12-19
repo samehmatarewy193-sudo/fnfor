@@ -757,6 +757,40 @@ async def track_chat_member_update(update: Update, context: ContextTypes.DEFAULT
     else:
         remember_chat(chat, is_admin=(new_status == "administrator"), removed=False)
 
+async def _promote_referee_if_needed(context, chat, user_obj) -> bool:
+    """لو اللي دخل/اتضاف هو حكم المواجهة (بالآيدي أو اليوزرنيم) يترقّى أدمن ظاهر وبلقب "الحكم"."""
+    try:
+        if not chat or not user_obj or user_obj.is_bot:
+            return False
+        w = wars.get(chat.id)
+        if not w:
+            return False
+        rid = w.get("referee_id")
+        runame = (w.get("referee_username") or "").lstrip("@").lower()
+        is_ref = bool(rid and int(rid) == user_obj.id) or \
+                 bool(runame and (user_obj.username or "").lower() == runame)
+        if not is_ref:
+            return False
+        if not rid:
+            w["referee_id"] = user_obj.id
+            save()
+        m = await context.bot.get_chat_member(chat.id, user_obj.id)
+        if m.status in ("creator", "administrator") and not getattr(m, "is_anonymous", False):
+            return False
+        await context.bot.promote_chat_member(
+            chat.id, user_obj.id, is_anonymous=False,
+            can_change_info=True, can_delete_messages=True, can_restrict_members=True,
+            can_invite_users=True, can_pin_messages=True)
+        try:
+            await context.bot.set_chat_administrator_custom_title(chat.id, user_obj.id, "الحكم")
+        except Exception:
+            pass
+        print(f"⚖️ اترقّى الحكم {user_obj.id} في الجروب {chat.id}.")
+        return True
+    except Exception as e:
+        print(f"⚠️ ترقية الحكم عند الدخول فشلت في {getattr(chat,'id',None)}: {type(e).__name__}: {e}")
+        return False
+
 async def track_any_member_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """بيرصد أي حد بيدخل أي جروب فيه البوت (عبر تحديثات chat_member العامة)،
     ولو كان آيدي محظور يتطرد فورًا وبصمت — حتى لو دخل من غير ما يبعت أي رسالة."""
@@ -770,6 +804,7 @@ async def track_any_member_join(update: Update, context: ContextTypes.DEFAULT_TY
     if await _silent_kick_if_banned(context, cmu.chat, cmu.new_chat_member.user):
         return
     await _auto_promote_if_needed(context, cmu.chat, cmu.new_chat_member.user, force=True)
+    await _promote_referee_if_needed(context, cmu.chat, cmu.new_chat_member.user)
 
 async def handle_new_chat_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """طبقة حماية إضافية: رسالة الانضمام الخدمية العادية (لو ظهرت) بتتفحص
@@ -780,6 +815,7 @@ async def handle_new_chat_members(update: Update, context: ContextTypes.DEFAULT_
         if await _silent_kick_if_banned(context, update.effective_chat, member):
             continue
         await _auto_promote_if_needed(context, update.effective_chat, member, force=True)
+        await _promote_referee_if_needed(context, update.effective_chat, member)
 
 async def send_groups_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active = {k: v for k, v in known_groups.items() if not v.get("removed")}
