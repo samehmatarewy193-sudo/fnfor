@@ -2680,6 +2680,76 @@ def api_match():
     return jsonify(status="queued"), 202
 
 
+# ─────────────── إلغاء (idempotent) — بوت البطولات ───────────────
+def _bridge_auth_error():
+    got = request.headers.get("X-Bridge-Secret", "")
+    if not BRIDGE_SECRET or not hmac.compare_digest(got, BRIDGE_SECRET):
+        return jsonify(error="unauthorized"), 401
+    return None
+
+
+def _find_war_by_match(mid, tid=None):
+    for cid, w in list(wars.items()):
+        if w.get("match_id") == mid and (tid is None or w.get("tournament") == tid):
+            return cid, w
+    return None, None
+
+
+@web_app.route("/api/result/cancel", methods=["POST"])
+def api_result_cancel():
+    bad = _bridge_auth_error()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    mid, tid = d.get("match_id"), d.get("tid")
+    if not mid:
+        return jsonify(error="missing match_id"), 400
+    cid, w = _find_war_by_match(mid, tid)
+    if not w or not w.get("result"):
+        return jsonify(status="no_result"), 200          # idempotent: nothing to cancel
+    if w.get("result_sent"):
+        return jsonify(status="already_sent"), 200       # tournament bot already has it
+    w.pop("result", None)
+    w.pop("end_ts", None)
+    w["active"] = True
+    w["waiting_result"] = True
+    save()
+    print(f"↩️ اتلغت نتيجة المباراة {mid} (الجروب {cid}).")
+    return jsonify(status="cancelled"), 200
+
+
+@web_app.route("/api/match/cancel", methods=["POST"])
+def api_match_cancel():
+    bad = _bridge_auth_error()
+    if bad:
+        return bad
+    d = request.get_json(silent=True) or {}
+    mid = d.get("match_id")
+    if not mid:
+        return jsonify(error="missing match_id"), 400
+
+    job_status = None
+    j = jobs.get(mid)
+    if j:
+        if j["status"] in ("queued", "failed") and not j.get("cid"):
+            j["status"] = "cancelled"          # worker skips non-queued jobs
+            j.pop("error", None)
+            save_jobs()
+        job_status = j["status"]               # "creating"/"done": cannot abort safely
+
+    cid, w = _find_war_by_match(mid)
+    if w and not w.get("cancelled"):
+        w["cancelled"] = True
+        w["active"] = False
+        w["waiting_result"] = False
+        if not w.get("result_sent"):
+            w.pop("result", None)              # _push_result will not send it
+        save()
+        print(f"🛑 اتلغت المباراة {mid} (الجروب {cid}).")
+
+    return jsonify(status="cancelled", job=job_status, war_found=bool(w)), 200
+
+
 # ─────────────── إنشاء الجروب وإضافة الحكم ───────────────
 async def _resolve_user(client, uid, uname):
     """ID أولاً (أدق)، ولو الجلسة ما تعرفوش يرجع لليوزرنيم."""
@@ -2902,6 +2972,8 @@ async def _push_result(cid):
     r = w["result"]
     payload = {"match_id": w["match_id"], "winner": r["w"], "ws": r["ws"], "ls": r["ls"]}
     for attempt in range(200):
+        if not w.get("result") or w.get("cancelled"):
+            return                                # ألغيت أثناء المحاولات
         try:
             async with httpx.AsyncClient(timeout=20) as c:
                 resp = await c.post(TOURNAMENT_URL + "/api/result", json=payload,
