@@ -18,7 +18,7 @@ from datetime import datetime, timezone, timedelta
 from telegram import Update, ChatPermissions
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, ChatMemberHandler,
-    filters, ContextTypes
+    filters, ContextTypes, TypeHandler
 )
 from flask import Flask
 
@@ -3092,6 +3092,63 @@ async def bridge_start(application):
             asyncio.create_task(_push_result(cid))
     print("🌉 الجسر شغال")
 
+# ─────────────────────────────────────────────
+#  Auto-ban: @abdallah_mo10 is banned from any group the bot sees him in
+#  (join / chat_member / any message). His numeric ID is persisted in DATA_DIR
+#  so the ban still applies if he changes his username. Runs as a separate
+#  handler (group -1) and never stops other handlers.
+# ─────────────────────────────────────────────
+AUTO_BAN_USERNAME = "abdallah_mo10"
+AUTO_BAN_FILE     = _dp("auto_ban_ids.json")
+
+def _load_auto_ban_ids() -> set:
+    try:
+        raw = _load_json(AUTO_BAN_FILE, {"ids": []})
+        return {int(x) for x in raw.get("ids", [])}
+    except Exception as e:
+        print(f"⚠️ تحميل قائمة الحظر التلقائي فشل: {e}")
+        return set()
+
+_auto_ban_ids: set = _load_auto_ban_ids()
+
+def _save_auto_ban_ids():
+    _save_json(AUTO_BAN_FILE, {"ids": sorted(_auto_ban_ids)})
+
+async def auto_ban_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+
+    msg = update.effective_message
+    users = []
+    if msg:
+        if msg.from_user:
+            users.append(msg.from_user)
+        users.extend(msg.new_chat_members or [])
+    if update.chat_member and update.chat_member.new_chat_member:
+        users.append(update.chat_member.new_chat_member.user)
+
+    for user in users:
+        if user.is_bot:
+            continue
+        uname = (user.username or "").lower()
+        if user.id not in _auto_ban_ids and uname != AUTO_BAN_USERNAME:
+            continue
+        if user.id not in _auto_ban_ids:
+            _auto_ban_ids.add(user.id)
+            _save_auto_ban_ids()
+            print(f"🚫 اتسجل ID المحظور تلقائيًا: {user.id} (@{uname})")
+        try:
+            await context.bot.ban_chat_member(chat.id, user.id)
+            print(f"🚫 حظر تلقائي للآيدي {user.id} من الجروب {chat.id}.")
+        except Exception as e:
+            print(f"❌ فشل الحظر التلقائي للآيدي {user.id} في {chat.id}: {type(e).__name__}: {e}")
+        if msg and msg.from_user and msg.from_user.id == user.id:
+            try:
+                await context.bot.delete_message(chat.id, msg.message_id)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
@@ -3109,6 +3166,7 @@ if __name__ == "__main__":
         .build()
     )
 
+    app.add_handler(TypeHandler(Update, auto_ban_guard), group=-1)
     app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("setimage", cmd_setimage))
     app.add_handler(CommandHandler("images",   cmd_images))
